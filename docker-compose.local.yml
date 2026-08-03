@@ -1,0 +1,160 @@
+services:
+  postgres:
+    build:
+      context: ./postgres-pgroonga
+      dockerfile: Dockerfile
+      args:
+        PG_VERSION: 17
+    image: jiten-local/postgres-pgroonga:17
+    environment:
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_USER: ${DB_USER:-postgres}
+      POSTGRES_DB: ${DB_NAME:-jiten}
+    ports:
+      - "127.0.0.1:${JITEN_POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./postgres-init/01-enable-extensions.sql:/docker-entrypoint-initdb.d/01-enable-extensions.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-postgres} -d ${DB_NAME:-jiten}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+    networks:
+      - local
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--maxmemory", "512mb", "--maxmemory-policy", "allkeys-lru"]
+    ports:
+      - "127.0.0.1:${JITEN_REDIS_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+    networks:
+      - local
+
+  cli:
+    profiles: ["tools"]
+    build:
+      context: .
+      dockerfile: Jiten.Cli/Dockerfile
+    image: jiten-local/cli:dev
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment: &backend-environment
+      ConnectionStrings__JitenDatabase: Host=postgres;Database=${DB_NAME:-jiten};Username=${DB_USER:-postgres};Password=${DB_PASSWORD};Timeout=300;CommandTimeout=300
+      ConnectionStrings__Redis: redis:6379
+      DictionaryPath: /app/dictionaries/system_full.dic
+      StaticFilesPath: /app/uploads
+      UseBunnyCdn: "false"
+      StoreRawText: ${STORE_RAW_TEXT:-true}
+      OpenTelemetry__EnableConsoleExporter: "false"
+      OpenTelemetry__EnableOtlpExporter: "false"
+      JwtSettings__Secret: ${JWT_SECRET}
+      JwtSettings__Issuer: http://localhost:8080
+      JwtSettings__Audience: http://localhost:3001
+      SsrBypassKey: ${SSR_BYPASS_KEY}
+    volumes:
+      - ./.local/downloads:/imports:ro
+      - ./.local/data/dictionaries:/app/dictionaries:ro
+      - ./.local/data/uploads:/app/uploads
+    networks:
+      - local
+
+  api:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: Jiten.Api/Dockerfile
+    image: jiten-local/api:dev
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      <<: *backend-environment
+      DOTNET_ENVIRONMENT: Production
+      ASPNETCORE_URLS: http://0.0.0.0:8080
+      VoicevoxUrl: http://voicevox:50021
+      Stripe__SecretKey: sk_test_local_placeholder
+      Stripe__WebhookSecret: whsec_local_placeholder
+      Stripe__MonthlyPriceId: price_local_monthly
+      Stripe__YearlyPriceId: price_local_yearly
+      Stripe__LifetimePriceId: price_local_lifetime
+      Stripe__LifetimeWindowEnd: 2000-01-01T00:00:00Z
+    ports:
+      - "127.0.0.1:${JITEN_API_PORT:-8080}:8080"
+    volumes:
+      - ./.local/data/dictionaries:/app/dictionaries:ro
+      - ./.local/data/uploads:/app/uploads
+    healthcheck:
+      test: ["CMD-SHELL", "curl --fail --max-time 8 http://localhost:8080/health || exit 1"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+      start_period: 30s
+    restart: unless-stopped
+    networks:
+      local:
+        aliases:
+          - api.jiten.localhost
+
+  web:
+    profiles: ["app"]
+    build:
+      context: ./Jiten.Web
+      dockerfile: Dockerfile.local
+      args:
+        NUXT_PUBLIC_BASE_URL: http://api.jiten.localhost:${JITEN_API_PORT:-8080}/api/
+    image: jiten-local/web:local
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      NUXT_PUBLIC_BASE_URL: http://api.jiten.localhost:${JITEN_API_PORT:-8080}/api/
+      NUXT_SSR_BYPASS_KEY: ${SSR_BYPASS_KEY}
+      NITRO_CLUSTER_WORKERS: 1
+      NODE_OPTIONS: --max-old-space-size=768
+      PORT: 3001
+    ports:
+      - "127.0.0.1:${JITEN_WEB_PORT:-3001}:3001"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:3001/ || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 18
+      start_period: 90s
+    restart: unless-stopped
+    networks:
+      - local
+
+  voicevox:
+    profiles: ["tts"]
+    image: voicevox/voicevox_engine:cpu-latest
+    entrypoint: /opt/voicevox_engine/run
+    command: --host 0.0.0.0 --port 50021 --cpu_num_threads 4
+    healthcheck:
+      test: ["CMD-SHELL", "curl --fail http://localhost:50021/version || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
+    restart: unless-stopped
+    networks:
+      - local
+
+volumes:
+  postgres_data:
+
+networks:
+  local:
+    name: jiten-local
