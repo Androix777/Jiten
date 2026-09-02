@@ -1,5 +1,7 @@
 using FluentAssertions;
 using Jiten.Api.Services;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Time.Testing;
 
 namespace Jiten.Tests;
@@ -7,6 +9,30 @@ namespace Jiten.Tests;
 public class ParseThrottleServiceTests
 {
     private static readonly DateTimeOffset Start = new(2026, 9, 8, 0, 0, 0, TimeSpan.Zero);
+
+    [Fact]
+    public void ConfiguredBudgetIsUsedAndRestoredAfterTheWindow()
+    {
+        var clock = new FakeTimeProvider(Start);
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["LocalParseLimits:ThrottleBudgetPerWindow"] = "2147483647"
+        }).Build();
+        using var services = new ServiceCollection()
+            .AddSingleton<IConfiguration>(configuration)
+            .AddSingleton<TimeProvider>(clock)
+            .AddSingleton<IParseThrottleService, ParseThrottleService>()
+            .BuildServiceProvider();
+        var throttle = services.GetRequiredService<IParseThrottleService>();
+
+        throttle.TryConsume("u", int.MaxValue, out _).Should().BeTrue();
+        throttle.TryConsume("u", 1, out var retryAfter).Should().BeFalse();
+        retryAfter.Should().Be(ParseThrottleService.Window);
+
+        clock.Advance(ParseThrottleService.Window);
+        throttle.TryConsume("u", int.MaxValue, out retryAfter).Should().BeTrue();
+        retryAfter.Should().Be(TimeSpan.Zero);
+    }
 
     [Fact]
     public void TinyRequestsAreChargedTheMinimum()

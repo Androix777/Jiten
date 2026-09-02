@@ -50,6 +50,10 @@ function Initialize-LocalEnvironment {
             "JWT_SECRET=$(New-Secret 48)"
             "SSR_BYPASS_KEY=$(New-Secret 32)"
             'STORE_RAW_TEXT=true'
+            # Fork-local parse-limit overrides (int.MaxValue = effectively unlimited)
+            'LocalParseLimits__ReaderMaxChars=2147483647'
+            'LocalParseLimits__CustomDeckMaxChars=2147483647'
+            'LocalParseLimits__ThrottleBudgetPerWindow=2147483647'
             'ADMIN_EMAIL=admin@jiten.local'
             'ADMIN_USERNAME=admin'
             "ADMIN_PASSWORD=$adminPassword"

@@ -1,12 +1,15 @@
 using System.Collections.Concurrent;
+using Jiten.Api.Local;
+using Microsoft.Extensions.Configuration;
 
 namespace Jiten.Api.Services;
 
-public class ParseThrottleService(TimeProvider? timeProvider = null) : IParseThrottleService
+public class ParseThrottleService(TimeProvider? timeProvider = null, IConfiguration? config = null) : IParseThrottleService
 {
     public const int BudgetPerWindow = 200_000;
     public const int MinimumCharge = 1000;
     public static readonly TimeSpan Window = TimeSpan.FromMinutes(1);
+    private readonly int _budgetPerWindow = config is null ? BudgetPerWindow : LocalParseLimits.ThrottleBudgetPerWindow(config);
     private static readonly TimeSpan CleanupInterval = TimeSpan.FromMinutes(5);
 
     private readonly TimeProvider _timeProvider = timeProvider ?? TimeProvider.System;
@@ -20,13 +23,13 @@ public class ParseThrottleService(TimeProvider? timeProvider = null) : IParseThr
         CleanupIfNeeded(now);
 
         var charge = Math.Max(characterCount, MinimumCharge);
-        var bucket = _buckets.GetOrAdd(userId, _ => new UserBucket(BudgetPerWindow, now));
+        var bucket = _buckets.GetOrAdd(userId, _ => new UserBucket(_budgetPerWindow, now));
 
         lock (bucket)
         {
             if (now - bucket.WindowStart >= Window)
             {
-                bucket.Remaining = BudgetPerWindow;
+                bucket.Remaining = _budgetPerWindow;
                 bucket.WindowStart = now;
             }
 

@@ -62,6 +62,10 @@ services:
       JwtSettings__Issuer: http://localhost:8080
       JwtSettings__Audience: http://localhost:3001
       SsrBypassKey: ${SSR_BYPASS_KEY}
+      # Fork-local parse-limit overrides (int.MaxValue = effectively unlimited).
+      LocalParseLimits__ReaderMaxChars: ${LocalParseLimits__ReaderMaxChars:-2147483647}
+      LocalParseLimits__CustomDeckMaxChars: ${LocalParseLimits__CustomDeckMaxChars:-2147483647}
+      LocalParseLimits__ThrottleBudgetPerWindow: ${LocalParseLimits__ThrottleBudgetPerWindow:-2147483647}
     volumes:
       - ./.local/downloads:/imports:ro
       - ./.local/data/dictionaries:/app/dictionaries:ro

@@ -26,6 +26,9 @@ using Microsoft.EntityFrameworkCore;
 using WanaKanaShaapu;
 using Jiten.Core.Utils;
 using Microsoft.AspNetCore.Authorization;
+using Jiten.Api.Local;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Swashbuckle.AspNetCore.Annotations;
 
 namespace Jiten.Api.Controllers;
@@ -2219,7 +2222,7 @@ public class MediaDeckController(
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     public async Task<IResult> ParseCustomDeck([FromBody] ParseCustomDeckRequest request)
     {
-        if (request.Text.Length > 200000)
+        if (request.Text.Length > LocalParseLimits.CustomDeckMaxChars(HttpContext.RequestServices.GetRequiredService<IConfiguration>()))
             return Results.BadRequest();
 
         var deck = await Parser.Parser.ParseTextToDeck(contextFactory, storeRawText: true, text: request.Text);
