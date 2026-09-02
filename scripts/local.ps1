@@ -1,6 +1,6 @@
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('init', 'download', 'infra', 'bootstrap', 'up', 'dev', 'down', 'logs', 'status', 'credentials', 'purge')]
+    [ValidateSet('init', 'download', 'infra', 'bootstrap', 'up', 'update', 'migrate', 'flush-redis', 'dev', 'down', 'logs', 'status', 'credentials', 'purge')]
     [string]$Command = 'status',
 
     [switch]$Force
@@ -345,6 +345,27 @@ WHERE "NormalizedEmail" = upper('$adminEmailSql');
         }
         Invoke-Compose @('--profile', 'app', 'up', '-d', '--build')
         Show-Credentials
+    }
+    'update' {
+        if (-not (Test-Path -LiteralPath $bootstrapMarker)) {
+            throw 'The database is not initialized. Run: .\scripts\local.ps1 bootstrap'
+        }
+
+        Invoke-Compose @('up', '-d', '--build', 'postgres', 'redis')
+        Invoke-Compose @('--profile', 'tools', 'build', 'cli')
+        Invoke-Compose @('--profile', 'tools', 'run', '--rm', 'cli', '--verbose', '--apply-migrations')
+        Invoke-Compose @('--profile', 'tools', 'run', '--rm', 'cli', '--flush-redis')
+        Invoke-Compose @('--profile', 'app', 'up', '-d', '--build')
+        Write-Host 'Update complete: migrations applied, parser cache flushed, application rebuilt.' -ForegroundColor Green
+        Show-Credentials
+    }
+    'migrate' {
+        Invoke-Compose @('up', '-d', 'postgres', 'redis')
+        Invoke-Compose @('--profile', 'tools', 'build', 'cli')
+        Invoke-Compose @('--profile', 'tools', 'run', '--rm', 'cli', '--verbose', '--apply-migrations')
+    }
+    'flush-redis' {
+        Invoke-Compose @('--profile', 'tools', 'run', '--rm', 'cli', '--flush-redis')
     }
     'dev' {
         if (-not (Test-Path -LiteralPath $bootstrapMarker)) {
