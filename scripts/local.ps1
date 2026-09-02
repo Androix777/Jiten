@@ -1,9 +1,11 @@
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('init', 'download', 'infra', 'bootstrap', 'up', 'update', 'migrate', 'flush-redis', 'dev', 'down', 'logs', 'status', 'credentials', 'purge')]
+    [ValidateSet('init', 'download', 'infra', 'bootstrap', 'up', 'update', 'update-dictionaries', 'rebuild-wordsets', 'migrate', 'flush-redis', 'dev', 'down', 'logs', 'status', 'credentials', 'purge')]
     [string]$Command = 'status',
 
-    [switch]$Force
+    [switch]$Force,
+
+    [switch]$DryRun
 )
 
 $ErrorActionPreference = 'Stop'
@@ -264,6 +266,52 @@ function Download-Dictionaries {
     Write-Host 'Dictionary files are ready.' -ForegroundColor Green
 }
 
+function Update-WordSets {
+    # Membership is derived from the dictionary, so the set is rebuilt rather than topped up.
+    # A sync can add name-range forms and deactivate others; an additive pass would keep the
+    # stale ones and give new rows positions that collide with existing members.
+    # Only members are replaced. The set row survives, so the user's "known" mark on it
+    # (user.UserWordSetStates, keyed by SetId) is untouched.
+    Invoke-PostgresSql @'
+BEGIN;
+
+INSERT INTO jiten."WordSets" ("Slug", "Name", "Description", "WordCount", "CreatedAt")
+VALUES ('names', 'Names', 'All active entries imported from JMnedict.', 0, CURRENT_TIMESTAMP)
+ON CONFLICT ("Slug") DO NOTHING;
+
+DELETE FROM jiten."WordSetMembers"
+WHERE "SetId" = (SELECT "SetId" FROM jiten."WordSets" WHERE "Slug" = 'names');
+
+INSERT INTO jiten."WordSetMembers" ("SetId", "WordId", "ReadingIndex", "Position")
+SELECT ws."SetId", f."WordId", f."ReadingIndex", f."Position"
+FROM jiten."WordSets" ws
+CROSS JOIN (
+    SELECT wf."WordId",
+           wf."ReadingIndex",
+           (ROW_NUMBER() OVER (ORDER BY wf."WordId", wf."ReadingIndex") - 1)::integer AS "Position"
+    FROM jmdict."WordForms" wf
+    WHERE wf."WordId" >= 5000000
+      AND wf."WordId" < 8000000
+      AND wf."IsActiveInLatestSource" = TRUE
+) f
+WHERE ws."Slug" = 'names';
+
+UPDATE jiten."WordSets" ws
+SET "WordCount" = (SELECT COUNT(DISTINCT wsm."WordId")
+                   FROM jiten."WordSetMembers" wsm
+                   WHERE wsm."SetId" = ws."SetId")
+WHERE ws."Slug" = 'names';
+
+COMMIT;
+
+SELECT ws."Slug", ws."Name", ws."WordCount", COUNT(wsm.*) AS "FormCount"
+FROM jiten."WordSets" ws
+LEFT JOIN jiten."WordSetMembers" wsm ON wsm."SetId" = ws."SetId"
+WHERE ws."Slug" = 'names'
+GROUP BY ws."Slug", ws."Name", ws."WordCount";
+'@
+}
+
 function Show-Credentials {
     Import-LocalEnv
     Write-Host "Web:      http://localhost:$($env:JITEN_WEB_PORT)"
@@ -358,6 +406,61 @@ WHERE "NormalizedEmail" = upper('$adminEmailSql');
         Invoke-Compose @('--profile', 'app', 'up', '-d', '--build')
         Write-Host 'Update complete: migrations applied, parser cache flushed, application rebuilt.' -ForegroundColor Green
         Show-Credentials
+    }
+    'update-dictionaries' {
+        # Every download helper skips a file that is already on disk, so refreshing has to
+        # begin by deleting what it intends to replace.
+        $stale = @(
+            (Join-Path $downloadsDir 'JMdict.dtd')
+            (Join-Path $downloadsDir 'JMdict.gz')
+            (Join-Path $downloadsDir 'JMdict')
+            (Join-Path $downloadsDir 'JMdict.bootstrap')
+            (Join-Path $downloadsDir 'JMdict_e_NG.gz')
+            (Join-Path $downloadsDir 'JMdict_e_NG')
+            (Join-Path $downloadsDir 'JMnedict.xml.gz')
+            (Join-Path $downloadsDir 'JMnedict.xml')
+            (Join-Path $downloadsDir 'JmdictFurigana.json')
+            (Join-Path $dictionaryDir 'system_full.dic')
+        )
+        foreach ($path in $stale) {
+            if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
+        }
+        if (Test-Path -LiteralPath $downloadsDir) {
+            Get-ChildItem -LiteralPath $downloadsDir -Filter 'sudachidict_full-*.whl' | Remove-Item -Force
+        }
+        $sudachiExtractDir = Join-Path $localDir 'tmp'
+        if (Test-Path -LiteralPath $sudachiExtractDir) { Remove-Item -LiteralPath $sudachiExtractDir -Recurse -Force }
+
+        Download-Dictionaries
+
+        Invoke-Compose @('up', '-d', 'postgres', 'redis')
+        Invoke-Compose @('--profile', 'tools', 'build', 'cli')
+
+        $syncArgs = @('--profile', 'tools', 'run', '--rm', 'cli', '--verbose', '--sync-jmdict',
+                      '--xml', '/imports/JMdict.dtd', '--dic', '/imports/JMdict_e_NG',
+                      '--furi', '/imports/JmdictFurigana.json')
+
+        if ($DryRun) {
+            Invoke-Compose ($syncArgs + @('--dry-run', '--output', '/app/uploads/jmdict-sync-changes.txt'))
+            Write-Host "Dry run complete. Report: $(Join-Path $uploadsDir 'jmdict-sync-changes.txt')" -ForegroundColor Green
+            Write-Host 'Dictionary files on disk were refreshed; the database was not touched.'
+            break
+        }
+
+        Invoke-Compose $syncArgs
+        # The sync activates and creates forms in the JMNedict range too, so the set built
+        # from them is stale the moment it finishes.
+        Update-WordSets
+        # Sudachi tokenisation changes with the new dictionary, so cached parses are stale.
+        Invoke-Compose @('--profile', 'tools', 'run', '--rm', 'cli', '--flush-redis')
+        # The API reads system_full.dic once at startup.
+        Invoke-Compose @('--profile', 'app', 'up', '-d')
+        Write-Host 'Dictionaries updated: JMdict synced, Sudachi dictionary replaced, parser cache flushed.' -ForegroundColor Green
+        Write-Host 'JMNedict was not synced: the CLI has no working command for it.' -ForegroundColor Yellow
+    }
+    'rebuild-wordsets' {
+        Invoke-Compose @('up', '-d', 'postgres')
+        Update-WordSets
     }
     'migrate' {
         Invoke-Compose @('up', '-d', 'postgres', 'redis')
