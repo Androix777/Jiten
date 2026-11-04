@@ -59,7 +59,7 @@ services:
       OpenTelemetry__EnableConsoleExporter: "false"
       OpenTelemetry__EnableOtlpExporter: "false"
       JwtSettings__Secret: ${JWT_SECRET}
-      JwtSettings__Issuer: http://localhost:8080
+      JwtSettings__Issuer: http://localhost:${JITEN_API_PORT:-8080}
       JwtSettings__Audience: http://localhost:3001
       SsrBypassKey: ${SSR_BYPASS_KEY}
       # Fork-local parse-limit overrides (int.MaxValue = effectively unlimited).
@@ -87,7 +87,7 @@ services:
     environment:
       <<: *backend-environment
       DOTNET_ENVIRONMENT: Production
-      ASPNETCORE_URLS: http://0.0.0.0:8080
+      ASPNETCORE_URLS: http://0.0.0.0:${JITEN_API_PORT:-8080}
       VoicevoxUrl: http://voicevox:50021
       Stripe__SecretKey: sk_test_local_placeholder
       Stripe__WebhookSecret: whsec_local_placeholder
@@ -96,12 +96,12 @@ services:
       Stripe__LifetimePriceId: price_local_lifetime
       Stripe__LifetimeWindowEnd: 2000-01-01T00:00:00Z
     ports:
-      - "127.0.0.1:${JITEN_API_PORT:-8080}:8080"
+      - "127.0.0.1:${JITEN_API_PORT:-8080}:${JITEN_API_PORT:-8080}"
     volumes:
       - ./.local/data/dictionaries:/app/dictionaries:ro
       - ./.local/data/uploads:/app/uploads
     healthcheck:
-      test: ["CMD-SHELL", "curl --fail --max-time 8 http://localhost:8080/health || exit 1"]
+      test: ["CMD-SHELL", "curl --fail --max-time 8 http://localhost:${JITEN_API_PORT:-8080}/health || exit 1"]
       interval: 5s
       timeout: 10s
       retries: 20
