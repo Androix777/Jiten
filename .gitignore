@@ -291,6 +291,9 @@ __pycache__/
 # Environment Files
 .env
 .local/
+jiten-vocabulary-export-*.json
+jiten_backup.json
+jiten_local_import*.json
 
 .claude/
 nul

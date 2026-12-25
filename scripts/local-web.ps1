@@ -1,19 +1,8 @@
 $ErrorActionPreference = 'Stop'
 
-$repoRoot = Split-Path -Parent $PSScriptRoot
-$localDir = Join-Path $repoRoot '.local'
+. "$PSScriptRoot\local-env.ps1"
+Import-LocalEnv
 $webDir = Join-Path $repoRoot 'Jiten.Web'
-$envFile = Join-Path $localDir '.env'
-
-if (-not (Test-Path -LiteralPath $envFile)) {
-    throw "Local environment is not initialized. Run: .\scripts\local.ps1 init"
-}
-
-Get-Content -LiteralPath $envFile | ForEach-Object {
-    if ($_ -match '^([^#=]+)=(.*)$') {
-        [Environment]::SetEnvironmentVariable($matches[1], $matches[2], 'Process')
-    }
-}
 
 $env:NUXT_PUBLIC_BASE_URL = 'https://localhost:7299/api/'
 $env:NUXT_SSR_BYPASS_KEY = $env:SSR_BYPASS_KEY

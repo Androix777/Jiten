@@ -14,12 +14,13 @@ const dbg = (...args: unknown[]) => {
 };
 
 export const useAuthStore = defineStore('auth', () => {
+  const productionCookies = process.env.NODE_ENV === 'production' && !useRuntimeConfig().public.baseURL.startsWith('http://api.jiten.localhost:');
   const tokenCookie = useCookie('token', {
     watch: true,
     maxAge: 60 * 60 * 24 * 7, // 7 days
     path: '/',
-    domain: process.env.NODE_ENV === 'production' ? '.jiten.moe' : undefined,
-    secure: process.env.NODE_ENV === 'production',
+    domain: productionCookies ? '.jiten.moe' : undefined,
+    secure: productionCookies,
     sameSite: 'lax',
   });
 
@@ -27,8 +28,8 @@ export const useAuthStore = defineStore('auth', () => {
     watch: true,
     maxAge: 60 * 60 * 24 * 30, // 30 days
     path: '/',
-    domain: process.env.NODE_ENV === 'production' ? '.jiten.moe' : undefined,
-    secure: process.env.NODE_ENV === 'production',
+    domain: productionCookies ? '.jiten.moe' : undefined,
+    secure: productionCookies,
     sameSite: 'lax',
   });
 

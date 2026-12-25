@@ -1,19 +1,19 @@
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('init', 'download', 'infra', 'bootstrap', 'up', 'update', 'update-dictionaries', 'rebuild-wordsets', 'migrate', 'flush-redis', 'dev', 'down', 'logs', 'status', 'credentials', 'purge')]
+    [ValidateSet('init', 'download', 'infra', 'bootstrap', 'up', 'update', 'update-dictionaries', 'import-vocabulary', 'rebuild-wordsets', 'migrate', 'flush-redis', 'dev', 'down', 'logs', 'status', 'credentials', 'purge')]
     [string]$Command = 'status',
 
     [switch]$Force,
 
-    [switch]$DryRun
+    [switch]$DryRun,
+
+    [string]$File
 )
 
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$repoRoot = Split-Path -Parent $PSScriptRoot
-$localDir = Join-Path $repoRoot '.local'
-$envFile = Join-Path $localDir '.env'
+. "$PSScriptRoot\local-env.ps1"
 $composeFile = Join-Path $repoRoot 'docker-compose.local.yml'
 $downloadsDir = Join-Path $localDir 'downloads'
 $dictionaryDir = Join-Path $localDir 'data\dictionaries'
@@ -69,6 +69,7 @@ function Initialize-LocalEnvironment {
         Copy-Item -LiteralPath (Join-Path $repoRoot 'Shared\sharedsettings.example.json') -Destination $sharedSettings
     }
 
+    if ($Command -notin @('dev', 'init')) { return }
     $certPath = Join-Path $certsDir 'localhost.pem'
     $keyPath = Join-Path $certsDir 'localhost-key.pem'
     if (-not (Test-Path -LiteralPath $certPath) -or -not (Test-Path -LiteralPath $keyPath)) {
@@ -90,20 +91,22 @@ function Initialize-LocalEnvironment {
     }
 }
 
-function Import-LocalEnv {
-    Initialize-LocalEnvironment
-    Get-Content -LiteralPath $envFile | ForEach-Object {
-        if ($_ -match '^([^#=]+)=(.*)$') {
-            [Environment]::SetEnvironmentVariable($matches[1], $matches[2], 'Process')
-        }
-    }
-}
-
 function Invoke-Compose([string[]]$ComposeArgs) {
     & docker compose --project-name jiten-local --env-file $envFile -f $composeFile @ComposeArgs
     if ($LASTEXITCODE -ne 0) {
         throw "docker compose failed with exit code $LASTEXITCODE"
     }
+}
+
+function Backup-LocalDatabase([string]$Label) {
+    $backupDir = Join-Path $localDir 'backups'
+    New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
+    $dump = "pre-$Label-$(Get-Date -Format yyyyMMdd-HHmmss-fff).dump"
+    Invoke-Compose @('exec', '-T', 'postgres', 'pg_dump', '-U', $env:DB_USER, '-d', $env:DB_NAME, '-Fc', '-f', "/tmp/$dump")
+    Invoke-Compose @('exec', '-T', 'postgres', 'pg_restore', '-f', '/dev/null', "/tmp/$dump")
+    Invoke-Compose @('cp', "postgres:/tmp/$dump", (Join-Path $backupDir $dump))
+    Invoke-Compose @('exec', '-T', 'postgres', 'rm', '--', "/tmp/$dump")
+    Write-Host "Database backup: $backupDir\$dump"
 }
 
 function Invoke-PostgresScalar([string]$Sql) {
@@ -123,8 +126,8 @@ function Invoke-PostgresSql([string]$Sql) {
     }
 }
 
-function Save-Download([string]$Uri, [string]$Destination) {
-    if (Test-Path -LiteralPath $Destination) {
+function Save-Download([string]$Uri, [string]$Destination, [switch]$Refresh, [string]$Digest) {
+    if (-not $Refresh -and (Test-Path -LiteralPath $Destination)) {
         Write-Host "Already downloaded: $Destination"
         return
     }
@@ -135,11 +138,14 @@ function Save-Download([string]$Uri, [string]$Destination) {
     if ($LASTEXITCODE -ne 0) {
         throw "curl failed to download $Uri (exit code $LASTEXITCODE)."
     }
+    if ($Digest -and "sha256:$((Get-FileHash -LiteralPath $partial -Algorithm SHA256).Hash)" -ne $Digest) {
+        throw "Checksum mismatch for $Uri"
+    }
     Move-Item -LiteralPath $partial -Destination $Destination -Force
 }
 
-function Expand-Gzip([string]$Source, [string]$Destination) {
-    if (Test-Path -LiteralPath $Destination) {
+function Expand-Gzip([string]$Source, [string]$Destination, [switch]$Refresh) {
+    if (-not $Refresh -and (Test-Path -LiteralPath $Destination)) {
         Write-Host "Already extracted: $Destination"
         return
     }
@@ -148,122 +154,72 @@ function Expand-Gzip([string]$Source, [string]$Destination) {
     try {
         $gzip = [IO.Compression.GzipStream]::new($input, [IO.Compression.CompressionMode]::Decompress)
         try {
-            $output = [IO.File]::Create($Destination)
+            $output = [IO.File]::Create("$Destination.part")
             try { $gzip.CopyTo($output) } finally { $output.Dispose() }
         } finally { $gzip.Dispose() }
     } finally { $input.Dispose() }
+    Move-Item -LiteralPath "$Destination.part" -Destination $Destination -Force
 }
 
-function New-BootstrapJmDict([string]$Source, [string]$Destination) {
-    if (Test-Path -LiteralPath $Destination) {
-        Write-Host "Already prepared: $Destination"
-        return
-    }
-
-    $partial = "$Destination.part"
-    if (Test-Path -LiteralPath $partial) {
-        Remove-Item -LiteralPath $partial -Force
-    }
-
-    $utf8NoBom = New-Object Text.UTF8Encoding($false)
-    $reader = New-Object IO.StreamReader($Source, [Text.Encoding]::UTF8, $true)
-    try {
-        $writer = New-Object IO.StreamWriter($partial, $false, $utf8NoBom)
-        try {
-            $targetEntry = $false
-            $readingBlock = $null
-            $removed = 0
-            $duplicateText = -join ([char]0x3067, [char]0x308E, [char]0x3067, [char]0x308E)
-            $duplicateReading = "<reb>$duplicateText</reb>"
-
-            while (($line = $reader.ReadLine()) -ne $null) {
-                $trimmed = $line.Trim()
-
-                if ($readingBlock -ne $null) {
-                    [void]$readingBlock.Add($line)
-                    if ($trimmed -eq '</r_ele>') {
-                        $isDuplicate = $targetEntry -and ($readingBlock -contains $duplicateReading)
-                        if ($isDuplicate) {
-                            $removed++
-                        }
-                        else {
-                            foreach ($blockLine in $readingBlock) { $writer.WriteLine($blockLine) }
-                        }
-                        $readingBlock = $null
-                    }
-                    continue
-                }
-
-                if ($trimmed -eq '<ent_seq>2857539</ent_seq>') {
-                    $targetEntry = $true
-                }
-
-                if ($trimmed -eq '<r_ele>') {
-                    $readingBlock = New-Object 'Collections.Generic.List[string]'
-                    [void]$readingBlock.Add($line)
-                    continue
-                }
-
-                $writer.WriteLine($line)
-                if ($trimmed -eq '</entry>') { $targetEntry = $false }
-            }
-
-            if ($readingBlock -ne $null) {
-                throw 'Unexpected end of JMdict inside an r_ele block.'
-            }
-            if ($removed -ne 1) {
-                throw "Expected to remove exactly one duplicate reading from JMdict entry 2857539, removed $removed."
-            }
-        }
-        finally { $writer.Dispose() }
-    }
-    finally { $reader.Dispose() }
-
-    Move-Item -LiteralPath $partial -Destination $Destination
-    Write-Host "Prepared bootstrap JMdict: removed one normalized duplicate reading from entry 2857539."
-}
-
-function Download-Dictionaries {
-    Import-LocalEnv
-
+function Download-Dictionaries([switch]$Refresh) {
     # EDRDG currently serves these public files over HTTP; its ftp.edrdg.org HTTPS
     # endpoint presents a certificate for a different host and fails strict SNI validation.
-    Save-Download 'http://ftp.edrdg.org/pub/Nihongo/JMdict.dtd' (Join-Path $downloadsDir 'JMdict.dtd')
-    Save-Download 'http://ftp.edrdg.org/pub/Nihongo/JMdict.gz' (Join-Path $downloadsDir 'JMdict.gz')
-    Save-Download 'http://ftp.edrdg.org/pub/Nihongo/JMdict_e_NG.gz' (Join-Path $downloadsDir 'JMdict_e_NG.gz')
-    Save-Download 'http://ftp.edrdg.org/pub/Nihongo/JMnedict.xml.gz' (Join-Path $downloadsDir 'JMnedict.xml.gz')
-    Expand-Gzip (Join-Path $downloadsDir 'JMdict.gz') (Join-Path $downloadsDir 'JMdict')
-    Expand-Gzip (Join-Path $downloadsDir 'JMdict_e_NG.gz') (Join-Path $downloadsDir 'JMdict_e_NG')
-    Expand-Gzip (Join-Path $downloadsDir 'JMnedict.xml.gz') (Join-Path $downloadsDir 'JMnedict.xml')
-    New-BootstrapJmDict (Join-Path $downloadsDir 'JMdict') (Join-Path $downloadsDir 'JMdict.bootstrap')
+    Save-Download 'http://ftp.edrdg.org/pub/Nihongo/JMdict.dtd' (Join-Path $downloadsDir 'JMdict.dtd') -Refresh:$Refresh
+    $files = @('JMdict_e_NG', 'JMnedict.xml')
+    if (-not $Refresh) { $files += 'JMdict' }
+    foreach ($name in $files) {
+        $path = Join-Path $downloadsDir $name
+        Save-Download "http://ftp.edrdg.org/pub/Nihongo/$name.gz" "$path.gz" -Refresh:$Refresh
+        Expand-Gzip "$path.gz" $path -Refresh:$Refresh
+    }
 
     $furiganaPath = Join-Path $downloadsDir 'JmdictFurigana.json'
-    if (-not (Test-Path -LiteralPath $furiganaPath)) {
+    if ($Refresh -or -not (Test-Path -LiteralPath $furiganaPath)) {
         $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/Doublevil/JmdictFurigana/releases/latest'
         $asset = $release.assets | Where-Object { $_.name -match '^JmdictFurigana.*\.json$' } | Select-Object -First 1
         if (-not $asset) { throw 'Could not find JmdictFurigana JSON in the latest GitHub release.' }
-        Save-Download $asset.browser_download_url $furiganaPath
+        Save-Download $asset.browser_download_url $furiganaPath -Refresh:$Refresh -Digest $asset.digest
     }
 
+    if ($Refresh -and $DryRun) { return }
     $systemDictionary = Join-Path $dictionaryDir 'system_full.dic'
-    if (-not (Test-Path -LiteralPath $systemDictionary)) {
+    if ($Refresh -or -not (Test-Path -LiteralPath $systemDictionary)) {
         $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/WorksApplications/SudachiDict/releases/latest'
-        $asset = $release.assets | Where-Object { $_.name -match '^sudachidict_full-.*\.whl$' } | Select-Object -First 1
-        if (-not $asset) { throw 'Could not find the full Sudachi dictionary wheel in the latest GitHub release.' }
-        $wheelPath = Join-Path $downloadsDir $asset.name
-        Save-Download $asset.browser_download_url $wheelPath
-        $extractDir = Join-Path $localDir "tmp\sudachi-$($release.tag_name)"
-        if (-not (Test-Path -LiteralPath $extractDir)) {
-            New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
-            Add-Type -AssemblyName System.IO.Compression.FileSystem
-            [IO.Compression.ZipFile]::ExtractToDirectory($wheelPath, $extractDir)
-        }
-        $dictionary = Get-ChildItem -LiteralPath $extractDir -Recurse -File | Where-Object { $_.Name -in @('system.dic', 'system_full.dic') } | Select-Object -First 1
-        if (-not $dictionary) { throw 'system.dic was not found in the downloaded Sudachi wheel.' }
-        Copy-Item -LiteralPath $dictionary.FullName -Destination $systemDictionary
+        # Jiten uses Sudachi V0. GitHub wheels and release ZIPs switched to V1 in October 2026.
+        if ($release.tag_name -notmatch '^v(\d{8})') { throw 'Unexpected SudachiDict release tag.' }
+        $version = $Matches[1]
+        $archive = Join-Path $downloadsDir "sudachi-dictionary-$version-v0-full.zip"
+        Save-Download "https://d2ej7fkh96fzlu.cloudfront.net/sudachidict/sudachi-dictionary-$version-full.zip" $archive
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zip = [IO.Compression.ZipFile]::OpenRead($archive)
+        try {
+            $entry = $zip.Entries | Where-Object Name -eq 'system_full.dic' | Select-Object -First 1
+            if (-not $entry) { throw 'Missing system_full.dic in Sudachi archive.' }
+            $reader = [IO.BinaryReader]::new($entry.Open())
+            try { $header = [BitConverter]::ToString($reader.ReadBytes(8)) } finally { $reader.Dispose() }
+            if ($header -ne '34-44-39-92-1A-01-9F-CE') { throw 'Incompatible Sudachi dictionary. Keeping current version.' }
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, "$systemDictionary.part", $true)
+        } finally { $zip.Dispose() }
+        Move-Item -LiteralPath "$systemDictionary.part" -Destination $systemDictionary -Force
     }
 
     Write-Host 'Dictionary files are ready.' -ForegroundColor Green
+}
+
+function Sync-Dictionaries([switch]$Preview) {
+    $cli = @('--profile', 'tools', 'run', '--rm', '--no-deps', 'cli', '--verbose', '--xml', '/imports/JMdict.dtd')
+    $words = @('--sync-jmdict', '--dic', '/imports/JMdict_e_NG', '--furi', '/imports/JmdictFurigana.json')
+    $names = @('--sync-jmnedict', '/imports/JMnedict.xml')
+    if ($Preview) {
+        # The CLI has a single --output argument, so write the reports separately.
+        Invoke-Compose ($cli + $words + @('--dry-run', '--output', '/app/uploads/jmdict-sync-changes.txt'))
+        Invoke-Compose ($cli + $names + @('--dry-run', '--output', '/app/uploads/jmnedict-sync-changes.txt'))
+        return
+    }
+    # JMnedict changes the forms again after JMdict builds its redundancy graph.
+    Invoke-Compose ($cli + $words + $names + '--build-form-redundancies')
+    Update-WordSets
+    Invoke-Compose @('--profile', 'tools', 'run', '--rm', '--no-deps', 'cli', '--flush-redis')
 }
 
 function Update-WordSets {
@@ -312,16 +268,27 @@ GROUP BY ws."Slug", ws."Name", ws."WordCount";
 '@
 }
 
-function Show-Credentials {
-    Import-LocalEnv
+function Show-Addresses {
     Write-Host "Web:      http://localhost:$($env:JITEN_WEB_PORT)"
     Write-Host "API:      http://localhost:$($env:JITEN_API_PORT)"
+}
+
+function Show-Credentials {
+    Show-Addresses
     Write-Host "Email:    $($env:ADMIN_EMAIL)"
     Write-Host "Username: $($env:ADMIN_USERNAME)"
     Write-Host "Password: $($env:ADMIN_PASSWORD)"
 }
 
+Initialize-LocalEnvironment
 Import-LocalEnv
+
+if ($DryRun -and $Command -notin @('update-dictionaries', 'import-vocabulary')) {
+    throw '-DryRun is supported by update-dictionaries and import-vocabulary only.'
+}
+if ($Command -in @('dev', 'update', 'update-dictionaries', 'import-vocabulary') -and -not (Test-Path -LiteralPath $bootstrapMarker)) {
+    throw 'The database is not initialized. Run: .\scripts\local.ps1 bootstrap'
+}
 
 switch ($Command) {
     'init' {
@@ -337,7 +304,7 @@ switch ($Command) {
         if ((Test-Path -LiteralPath $bootstrapMarker) -and -not $Force) {
             Write-Host 'Bootstrap was already completed. Starting the application.'
             Invoke-Compose @('--profile', 'app', 'up', '-d', '--build')
-            Show-Credentials
+            Show-Addresses
             break
         }
 
@@ -354,8 +321,8 @@ SELECT CASE
 END;
 '@
         if ($dictionaryState -eq 'empty') {
-            Invoke-Compose @('--profile', 'tools', 'run', '--rm', 'cli', '--verbose', '--import', '--xml', '/imports/JMdict.dtd', '--dic', '/imports/JMdict.bootstrap', '--namedic', '/imports/JMnedict.xml', '--furi', '/imports/JmdictFurigana.json')
-            Invoke-Compose @('--profile', 'tools', 'run', '--rm', 'cli', '--verbose', '--sync-jmdict', '--xml', '/imports/JMdict.dtd', '--dic', '/imports/JMdict_e_NG', '--furi', '/imports/JmdictFurigana.json')
+            Invoke-Compose @('--profile', 'tools', 'run', '--rm', 'cli', '--verbose', '--import', '--xml', '/imports/JMdict.dtd', '--dic', '/imports/JMdict', '--namedic', '/imports/JMnedict.xml', '--furi', '/imports/JmdictFurigana.json')
+            Sync-Dictionaries
         }
         elseif ($dictionaryState -eq 'complete') {
             Write-Host 'Dictionary database is already imported and synced; skipping dictionary bootstrap.'
@@ -392,74 +359,58 @@ WHERE "NormalizedEmail" = upper('$adminEmailSql');
             throw 'Dictionaries are missing. Run: .\scripts\local.ps1 bootstrap'
         }
         Invoke-Compose @('--profile', 'app', 'up', '-d', '--build')
-        Show-Credentials
+        Show-Addresses
     }
     'update' {
-        if (-not (Test-Path -LiteralPath $bootstrapMarker)) {
-            throw 'The database is not initialized. Run: .\scripts\local.ps1 bootstrap'
+        Invoke-Compose @('--profile', 'app', '--profile', 'tools', 'build', 'api', 'web', 'cli')
+        Invoke-Compose @('up', '-d', '--no-recreate', '--wait', 'postgres', 'redis')
+        Backup-LocalDatabase 'update'
+        Invoke-Compose @('--profile', 'app', 'stop', 'web', 'api')
+        try {
+            Invoke-Compose @('--profile', 'tools', 'run', '--rm', '--no-deps', 'cli', '--verbose', '--apply-migrations')
+            Invoke-Compose @('--profile', 'tools', 'run', '--rm', '--no-deps', 'cli', '--flush-redis')
+        } catch {
+            Invoke-Compose @('--profile', 'app', 'start', 'api', 'web')
+            throw
         }
-
-        Invoke-Compose @('up', '-d', '--build', 'postgres', 'redis')
-        Invoke-Compose @('--profile', 'tools', 'build', 'cli')
-        Invoke-Compose @('--profile', 'tools', 'run', '--rm', 'cli', '--verbose', '--apply-migrations')
-        Invoke-Compose @('--profile', 'tools', 'run', '--rm', 'cli', '--flush-redis')
-        Invoke-Compose @('--profile', 'app', 'up', '-d', '--build')
+        Invoke-Compose @('--profile', 'app', 'up', '-d', '--no-deps', '--wait', 'api', 'web')
         Write-Host 'Update complete: migrations applied, parser cache flushed, application rebuilt.' -ForegroundColor Green
-        Show-Credentials
+        Show-Addresses
     }
     'update-dictionaries' {
-        # Every download helper skips a file that is already on disk, so refreshing has to
-        # begin by deleting what it intends to replace.
-        $stale = @(
-            (Join-Path $downloadsDir 'JMdict.dtd')
-            (Join-Path $downloadsDir 'JMdict.gz')
-            (Join-Path $downloadsDir 'JMdict')
-            (Join-Path $downloadsDir 'JMdict.bootstrap')
-            (Join-Path $downloadsDir 'JMdict_e_NG.gz')
-            (Join-Path $downloadsDir 'JMdict_e_NG')
-            (Join-Path $downloadsDir 'JMnedict.xml.gz')
-            (Join-Path $downloadsDir 'JMnedict.xml')
-            (Join-Path $downloadsDir 'JmdictFurigana.json')
-            (Join-Path $dictionaryDir 'system_full.dic')
-        )
-        foreach ($path in $stale) {
-            if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
-        }
-        if (Test-Path -LiteralPath $downloadsDir) {
-            Get-ChildItem -LiteralPath $downloadsDir -Filter 'sudachidict_full-*.whl' | Remove-Item -Force
-        }
-        $sudachiExtractDir = Join-Path $localDir 'tmp'
-        if (Test-Path -LiteralPath $sudachiExtractDir) { Remove-Item -LiteralPath $sudachiExtractDir -Recurse -Force }
-
-        Download-Dictionaries
-
-        Invoke-Compose @('up', '-d', 'postgres', 'redis')
+        Invoke-Compose @('up', '-d', '--no-recreate', '--wait', 'postgres', 'redis')
         Invoke-Compose @('--profile', 'tools', 'build', 'cli')
-
-        $syncArgs = @('--profile', 'tools', 'run', '--rm', 'cli', '--verbose', '--sync-jmdict',
-                      '--xml', '/imports/JMdict.dtd', '--dic', '/imports/JMdict_e_NG',
-                      '--furi', '/imports/JmdictFurigana.json')
-
+        if (-not $DryRun) { Backup-LocalDatabase 'dictionaries' }
+        Download-Dictionaries -Refresh
+        Sync-Dictionaries -Preview:$DryRun
         if ($DryRun) {
-            Invoke-Compose ($syncArgs + @('--dry-run', '--output', '/app/uploads/jmdict-sync-changes.txt'))
-            Write-Host "Dry run complete. Report: $(Join-Path $uploadsDir 'jmdict-sync-changes.txt')" -ForegroundColor Green
-            Write-Host 'Dictionary files on disk were refreshed; the database was not touched.'
+            Write-Host "Dry run complete. See jmdict-sync-changes.txt and jmnedict-sync-changes.txt in $uploadsDir."
             break
         }
-
-        Invoke-Compose $syncArgs
-        # The sync activates and creates forms in the JMNedict range too, so the set built
-        # from them is stale the moment it finishes.
-        Update-WordSets
-        # Sudachi tokenisation changes with the new dictionary, so cached parses are stale.
-        Invoke-Compose @('--profile', 'tools', 'run', '--rm', 'cli', '--flush-redis')
-        # The API reads system_full.dic once at startup.
-        Invoke-Compose @('--profile', 'app', 'up', '-d')
-        Write-Host 'Dictionaries updated: JMdict synced, Sudachi dictionary replaced, parser cache flushed.' -ForegroundColor Green
-        Write-Host 'JMNedict was not synced: the CLI has no working command for it.' -ForegroundColor Yellow
+        # A running API only reads Sudachi and the dictionary version at startup.
+        Invoke-Compose @('--profile', 'app', 'up', '-d', '--no-deps', '--force-recreate', '--wait', 'api', 'web')
+        Write-Host 'JMdict, JMnedict and Sudachi updated. Application ready.' -ForegroundColor Green
+    }
+    'import-vocabulary' {
+        if (-not $File -or -not (Test-Path -LiteralPath $File -PathType Leaf)) {
+            throw 'Supply -File with a Complete Backup JSON exported with Include word readings.'
+        }
+        $source = (Resolve-Path -LiteralPath $File).Path
+        Invoke-Compose @('up', '-d', '--no-recreate', '--wait', 'postgres', 'redis')
+        $importArgs = @('--profile', 'tools', 'run', '--rm', '--no-deps',
+            '-v', "${source}:/vocabulary.json:ro", 'cli', '--replace-vocabulary', '/vocabulary.json',
+            '--email', $env:ADMIN_EMAIL, '--namedic', '/imports/JMnedict.xml')
+        if ($DryRun) {
+            Invoke-Compose ($importArgs + '--dry-run')
+            break
+        }
+        Backup-LocalDatabase 'vocabulary'
+        Invoke-Compose $importArgs
+        # Reload in-memory user state and wait for the local API to become ready.
+        Invoke-Compose @('--profile', 'app', 'up', '-d', '--no-deps', '--force-recreate', '--wait', 'api')
     }
     'rebuild-wordsets' {
-        Invoke-Compose @('up', '-d', 'postgres')
+        Invoke-Compose @('up', '-d', '--no-recreate', '--wait', 'postgres')
         Update-WordSets
     }
     'migrate' {
@@ -471,9 +422,6 @@ WHERE "NormalizedEmail" = upper('$adminEmailSql');
         Invoke-Compose @('--profile', 'tools', 'run', '--rm', 'cli', '--flush-redis')
     }
     'dev' {
-        if (-not (Test-Path -LiteralPath $bootstrapMarker)) {
-            throw 'The database is not initialized. Run: .\scripts\local.ps1 bootstrap'
-        }
         Invoke-Compose @('up', '-d', 'postgres', 'redis')
         Start-Process powershell.exe -WorkingDirectory $repoRoot -ArgumentList '-NoExit', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'local-api.ps1')
         Start-Process powershell.exe -WorkingDirectory $repoRoot -ArgumentList '-NoExit', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'local-web.ps1')

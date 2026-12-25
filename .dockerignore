@@ -2,6 +2,11 @@
 .gitignore
 .gitattributes
 .local
+Shared/sharedsettings.json
+**/jiten-vocabulary-export-*.json
+**/jiten_backup.json
+**/jiten_local_import*.json
+scripts/local*.ps1
 .claude
 .agents
 .codex

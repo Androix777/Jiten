@@ -1928,9 +1928,7 @@ public static class JmDictHelper
                 if (reader.NodeType != XmlNodeType.EndElement) continue;
                 if (reader.Name != "entry") continue;
 
-                foreach (var form in wordInfo.Forms)
-                    form.Text = form.Text.Replace("ゎ", "わ").Replace("ヮ", "わ");
-
+                NormalizeImportForms(wordInfo.Forms);
                 wordInfos.Add(wordInfo);
 
                 break;
@@ -1940,6 +1938,19 @@ public static class JmDictHelper
         reader.Close();
 
         return wordInfos;
+    }
+
+    // Normalization can collapse two readings (e.g. JMdict 2857539). The first import
+    // must keep unique (type, text) pairs and contiguous indices, before any cards exist.
+    internal static void NormalizeImportForms(List<JmDictWordForm> forms)
+    {
+        var seen = new HashSet<(JmDictFormType, string)>();
+        forms.RemoveAll(form =>
+        {
+            form.Text = form.Text.Replace("ゎ", "わ").Replace("ヮ", "わ");
+            return !seen.Add((form.FormType, form.Text));
+        });
+        for (var i = 0; i < forms.Count; i++) forms[i].ReadingIndex = checked((short)i);
     }
 
     private static JmDictWordForm NewForm(int wordId, int index, string text, JmDictFormType formType, string? rubyText = null)

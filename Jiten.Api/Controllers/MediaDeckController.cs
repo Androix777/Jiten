@@ -26,9 +26,6 @@ using Microsoft.EntityFrameworkCore;
 using WanaKanaShaapu;
 using Jiten.Core.Utils;
 using Microsoft.AspNetCore.Authorization;
-using Jiten.Api.Local;
-using Microsoft.Extensions.Configuration;
-using Microsoft.Extensions.DependencyInjection;
 using Swashbuckle.AspNetCore.Annotations;
 
 namespace Jiten.Api.Controllers;
@@ -42,6 +39,7 @@ namespace Jiten.Api.Controllers;
 [Produces("application/json")]
 [SwaggerTag("Media decks and vocabulary")]
 public class MediaDeckController(
+    IConfiguration configuration,
     JitenDbContext context,
     IDbContextFactory<JitenDbContext> contextFactory,
     UserDbContext userContext,
@@ -2222,7 +2220,7 @@ public class MediaDeckController(
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     public async Task<IResult> ParseCustomDeck([FromBody] ParseCustomDeckRequest request)
     {
-        if (request.Text.Length > LocalParseLimits.CustomDeckMaxChars(HttpContext.RequestServices.GetRequiredService<IConfiguration>()))
+        if (request.Text.Length > configuration.GetValue("LocalParseLimits:CustomDeckMaxChars", 200_000))
             return Results.BadRequest();
 
         var deck = await Parser.Parser.ParseTextToDeck(contextFactory, storeRawText: true, text: request.Text);

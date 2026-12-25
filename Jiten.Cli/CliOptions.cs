@@ -7,6 +7,9 @@ public class CliOptions
     [Option('v', "verbose", Required = false, HelpText = "Set output to verbose messages.")]
     public bool Verbose { get; set; }
 
+    [Option("replace-vocabulary", HelpText = "Replace --email's word cards from a Complete Backup with word readings. Use --dry-run to check mappings first.")]
+    public string? ReplaceVocabulary { get; set; }
+
     [Option('i', "import", Required = false, HelpText = "Import the latest JMdict file.")]
     public bool Import { get; set; }
 

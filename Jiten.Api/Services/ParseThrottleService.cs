@@ -1,6 +1,4 @@
 using System.Collections.Concurrent;
-using Jiten.Api.Local;
-using Microsoft.Extensions.Configuration;
 
 namespace Jiten.Api.Services;
 
@@ -9,7 +7,7 @@ public class ParseThrottleService(TimeProvider? timeProvider = null, IConfigurat
     public const int BudgetPerWindow = 200_000;
     public const int MinimumCharge = 1000;
     public static readonly TimeSpan Window = TimeSpan.FromMinutes(1);
-    private readonly int _budgetPerWindow = config is null ? BudgetPerWindow : LocalParseLimits.ThrottleBudgetPerWindow(config);
+    private readonly int _budgetPerWindow = config?.GetValue<int?>("LocalParseLimits:ThrottleBudgetPerWindow") ?? BudgetPerWindow;
     private static readonly TimeSpan CleanupInterval = TimeSpan.FromMinutes(5);
 
     private readonly TimeProvider _timeProvider = timeProvider ?? TimeProvider.System;

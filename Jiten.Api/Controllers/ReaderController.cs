@@ -11,9 +11,6 @@ using Jiten.Parser;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
-using Jiten.Api.Local;
-using Microsoft.Extensions.Configuration;
-using Microsoft.Extensions.DependencyInjection;
 using Swashbuckle.AspNetCore.Annotations;
 
 namespace Jiten.Api.Controllers;
@@ -22,6 +19,7 @@ namespace Jiten.Api.Controllers;
 [Route("api/reader")]
 [Authorize]
 public class ReaderController(
+    IConfiguration configuration,
     JitenDbContext context,
     IDbContextFactory<JitenDbContext> contextFactory,
     ICurrentUserService currentUserService,
@@ -62,7 +60,7 @@ public class ReaderController(
     public async Task<IResult> Parse(ReaderParseRequest request)
     {
         var totalLength = request.Text.Sum(t => t.Length);
-        if (totalLength > LocalParseLimits.ReaderMaxChars(HttpContext.RequestServices.GetRequiredService<IConfiguration>()))
+        if (totalLength > configuration.GetValue("LocalParseLimits:ReaderMaxChars", 81_000))
             return Results.BadRequest("Text is too long");
 
         var extracted = request.Text.Select(FuriganaHintExtractor.Extract).ToArray();

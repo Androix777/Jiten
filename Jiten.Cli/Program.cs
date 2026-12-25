@@ -35,6 +35,20 @@ public class Program
 
     private static async Task ExecuteCommands(CliContext context, CliOptions options)
     {
+        if (options.ReplaceVocabulary != null)
+        {
+            try
+            {
+                await LocalVocabularyImport.Run(context, options);
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"Vocabulary import failed: {ex.Message}");
+                Environment.ExitCode = 1;
+            }
+            return;
+        }
+
         var importCommands = new ImportCommands(context);
         var deckCommands = new DeckCommands(context);
         var extractionCommands = new ExtractionCommands();

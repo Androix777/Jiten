@@ -1,18 +1,7 @@
 $ErrorActionPreference = 'Stop'
 
-$repoRoot = Split-Path -Parent $PSScriptRoot
-$localDir = Join-Path $repoRoot '.local'
-$envFile = Join-Path $localDir '.env'
-
-if (-not (Test-Path -LiteralPath $envFile)) {
-    throw "Local environment is not initialized. Run: .\scripts\local.ps1 init"
-}
-
-Get-Content -LiteralPath $envFile | ForEach-Object {
-    if ($_ -match '^([^#=]+)=(.*)$') {
-        [Environment]::SetEnvironmentVariable($matches[1], $matches[2], 'Process')
-    }
-}
+. "$PSScriptRoot\local-env.ps1"
+Import-LocalEnv
 
 $env:ConnectionStrings__JitenDatabase = "Host=localhost;Port=$($env:JITEN_POSTGRES_PORT);Database=$($env:DB_NAME);Username=$($env:DB_USER);Password=$($env:DB_PASSWORD);Timeout=300;CommandTimeout=300"
 $env:ConnectionStrings__Redis = "localhost:$($env:JITEN_REDIS_PORT)"

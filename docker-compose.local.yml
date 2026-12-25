@@ -116,7 +116,6 @@ services:
     profiles: ["app"]
     build:
       context: ./Jiten.Web
-      dockerfile: Dockerfile.local
       args:
         NUXT_PUBLIC_BASE_URL: http://api.jiten.localhost:${JITEN_API_PORT:-8080}/api/
     image: jiten-local/web:local
